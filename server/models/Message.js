@@ -2,12 +2,13 @@
 import mongoose from "mongoose";
 
 const messageSchema = new mongoose.Schema({
-  groupId: String,
+  groupId: { type: String, default: null },
+  privateRoom: { type: String, default: null },
+  isPrivate: { type: Boolean, default: false },
   senderId: String,
   senderName: String,
-  message: String,
-  isPrivate: { type: Boolean, default: false },
   toUserId: { type: String, default: null },
+  message: String,
   timestamp: { type: Date, default: Date.now },
 });
 

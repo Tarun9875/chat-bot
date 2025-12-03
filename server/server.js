@@ -8,10 +8,9 @@ import { Server } from "socket.io";
 import authRoutes from "./routes/auth.js";
 import groupRoutes from "./routes/group.js";
 import messageRoutes from "./routes/messages.js";
+import userRoutes from "./routes/user.js";
 import Message from "./models/Message.js";
-import User from "./models/User.js";
 import auth from "./middleware/auth.js";
-import user from "./routes/user.js";
 
 const app = express();
 app.use(cors());
@@ -23,152 +22,97 @@ mongoose
   .catch((err) => console.log("❌ DB Error:", err));
 
 app.use("/auth", authRoutes);
-app.use("/group", groupRoutes);
-app.use("/messages", messageRoutes);
-// additional routes...
-app.use("/groups", auth, groupRoutes); // protect group routes
-app.use("/messages", auth, messageRoutes); // protect message routes
-app.use("/user", auth, user); // protect user routes <----------------------------new addddadadad for new user show on dashboard
+app.use("/group", auth, groupRoutes);
+app.use("/messages", auth, messageRoutes);
+app.use("/user", auth, userRoutes);
 
 const server = createServer(app);
+const io = new Server(server, { cors: { origin: "*" } });
 
-const io = new Server(server, {
-  cors: { origin: "*" },
-});
+// 🔥 store online users
+let onlineUsers = new Map();
 
-// userId -> { name, sockets: Set<socketId> }
-const onlineUsers = new Map();
-
-const broadcastOnlineUsers = () => {
-  const list = Array.from(onlineUsers.entries()).map(([userId, info]) => ({
-    userId,
-    name: info.name,
-  }));
-  io.emit("onlineUsers", list);
-};
+/**
+ * Helper: make private room name
+ */
+const makeRoom = (a, b) => [a, b].sort().join("_");
 
 io.on("connection", (socket) => {
-  console.log("✅ Socket connected:", socket.id);
+  console.log("⚡ Socket connected:", socket.id);
 
-  socket.on("registerUser", ({ userId, name }) => {
-    socket.userId = userId;
-    socket.userName = name;
-
-    const existing = onlineUsers.get(userId) || { name, sockets: new Set() };
-    existing.sockets.add(socket.id);
-    existing.name = name;
-    onlineUsers.set(userId, existing);
-
-    broadcastOnlineUsers();
+  // 🔥 user comes online
+  socket.on("user-online", (userId) => {
+    onlineUsers.set(userId, socket.id);
+    io.emit("online-users", Array.from(onlineUsers.keys()));
   });
 
-  socket.on("joinGroup", (groupId) => {
-    socket.join(groupId);
-    console.log(`📌 Joined group: ${groupId}`);
+  socket.on("joinRoom", (room) => {
+    socket.join(room);
+    console.log(`📌 joined ${room}`);
+  });
+
+  socket.on("leaveRoom", (room) => {
+    socket.leave(room);
+    console.log(`↩ left ${room}`);
   });
 
   socket.on("sendMessage", async (data) => {
-    const {
-      groupId,
-      senderId,
-      senderName,
-      message,
-      isPrivate,
-      toUserId,
-    } = data;
-
-    const saved = await Message.create({
-      groupId,
-      senderId,
-      senderName,
-      message,
-      isPrivate: !!isPrivate,
-      toUserId: toUserId || null,
-      timestamp: Date.now(),
-    });
-
-    const payload = {
-      ...data,
-      timestamp: saved.timestamp,
-    };
-
-    if (isPrivate && toUserId) {
-      // send only to sender + target user
-      const target = onlineUsers.get(toUserId);
-      if (target) {
-        for (const sid of target.sockets) {
-          io.to(sid).emit("receiveMessage", payload);
-        }
-      }
-      // sender's own sockets
-      const self = onlineUsers.get(senderId);
-      if (self) {
-        for (const sid of self.sockets) {
-          io.to(sid).emit("receiveMessage", payload);
-        }
-      }
-    } else {
-      // normal group message
-      io.to(groupId).emit("receiveMessage", payload);
-    }
-
-    console.log(`💬 Message saved & sent to group ${groupId}`);
-  });
-
-  socket.on("typing", (data) => {
-    const { groupId, senderId, senderName, isPrivate, toUserId } = data;
-    if (isPrivate && toUserId) {
-      const target = onlineUsers.get(toUserId);
-      if (target) {
-        for (const sid of target.sockets) {
-          io.to(sid).emit("typing", { groupId, senderId, senderName, isPrivate: true });
-        }
-      }
-    } else {
-      socket.to(groupId).emit("typing", {
-        groupId,
+    try {
+      const {
+        room,
+        isPrivate,
         senderId,
         senderName,
-        isPrivate: false,
-      });
-    }
-  });
-
-  socket.on("stopTyping", (data) => {
-    const { groupId, senderId, senderName, isPrivate, toUserId } = data;
-    if (isPrivate && toUserId) {
-      const target = onlineUsers.get(toUserId);
-      if (target) {
-        for (const sid of target.sockets) {
-          io.to(sid).emit("stopTyping", { groupId, senderId, senderName, isPrivate: true });
-        }
-      }
-    } else {
-      socket.to(groupId).emit("stopTyping", {
+        message,
         groupId,
+        toUserId,
+      } = data;
+
+      if (isPrivate) {
+        const privateRoom = makeRoom(senderId, toUserId);
+
+        const saved = await Message.create({
+          privateRoom,
+          isPrivate: true,
+          senderId,
+          senderName,
+          toUserId,
+          message,
+          timestamp: Date.now(),
+        });
+
+        io.to(privateRoom).emit("receiveMessage", saved);
+        return;
+      }
+
+      const saved = await Message.create({
+        groupId,
+        isPrivate: false,
         senderId,
         senderName,
-        isPrivate: false,
+        message,
+        timestamp: Date.now(),
       });
+
+      io.to(groupId).emit("receiveMessage", saved);
+    } catch (err) {
+      console.error("sendMessage error:", err);
     }
   });
 
   socket.on("disconnect", () => {
-    console.log("❌ Socket disconnected:", socket.id);
-    const { userId } = socket;
-    if (userId && onlineUsers.has(userId)) {
-      const info = onlineUsers.get(userId);
-      info.sockets.delete(socket.id);
-      if (info.sockets.size === 0) {
-        onlineUsers.delete(userId);
-      } else {
-        onlineUsers.set(userId, info);
+    console.log("🔴 Socket disconnected:", socket.id);
+
+    // remove user from online map
+    for (let [uid, sid] of onlineUsers.entries()) {
+      if (sid === socket.id) {
+        onlineUsers.delete(uid);
       }
-      broadcastOnlineUsers();
     }
+
+    io.emit("online-users", Array.from(onlineUsers.keys()));
   });
 });
 
-server.listen(5000, () =>
-  console.log("🚀 Server running at http://localhost:5000")
-);
+const PORT = process.env.PORT || 5000;
+server.listen(PORT, () => console.log(`🚀 Server running on ${PORT}`));
